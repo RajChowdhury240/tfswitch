@@ -1,8 +1,12 @@
 README.md
 pyproject.toml
 setup.py
+tests/test_cli.py
+tests/test_windows.py
 tfswitch/__init__.py
+tfswitch/__main__.py
 tfswitch/cli.py
+tfswitch/windows.py
 tfswitch.egg-info/PKG-INFO
 tfswitch.egg-info/SOURCES.txt
 tfswitch.egg-info/dependency_links.txt

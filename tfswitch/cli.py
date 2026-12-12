@@ -1,174 +1,226 @@
+import argparse
 import os
 import platform
 import re
-import requests
-import zipfile
 import shutil
 import subprocess
-import urllib3
+import sys
+import zipfile
 from pathlib import Path
-from InquirerPy import inquirer
-from packaging import version as pkg_version
+from tempfile import TemporaryDirectory
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+import requests
+from packaging.version import Version
 
-IS_WINDOWS = platform.system().lower() == "windows"
+from . import windows
+
+IS_WINDOWS = platform.system() == "Windows"
+RELEASES = "https://releases.hashicorp.com/terraform"
+STABLE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 
 if IS_WINDOWS:
-    _appdata = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
-    TERRAFORM_DIR = _appdata / ".terraform_versions"
-    TERRAFORM_BIN = _appdata / ".terraform_bin" / "terraform.exe"
-    USER_BIN = Path.home() / "bin" / "terraform.exe"
+    _base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
     BIN_NAME = "terraform.exe"
 else:
-    TERRAFORM_DIR = Path.home() / ".terraform_versions"
-    TERRAFORM_BIN = Path.home() / ".terraform_bin" / "terraform"
-    USER_BIN = Path.home() / "bin" / "terraform"
+    _base = Path.home()
     BIN_NAME = "terraform"
+
+TERRAFORM_DIR = _base / ".terraform_versions"
+TERRAFORM_BIN = _base / ".terraform_bin" / BIN_NAME
+USER_BIN = Path.home() / "bin" / BIN_NAME
 
 
 def get_os_arch():
     system = platform.system().lower()
-    arch = platform.machine().lower()
+    machine = platform.machine().lower()
+    architectures = {
+        "x86_64": "amd64", "amd64": "amd64",
+        "arm64": "arm64", "aarch64": "arm64",
+    }
+    if system not in ("darwin", "linux", "windows") or machine not in architectures:
+        raise ValueError(f"Unsupported platform: {system}/{machine}")
+    return system, architectures[machine]
 
-    if system == "darwin":
-        system = "darwin"
-    elif system == "linux":
-        system = "linux"
-    elif system == "windows":
-        system = "windows"
-    else:
-        raise Exception(f"Unsupported system: {system}")
 
-    if arch in ("x86_64", "amd64"):
-        arch = "amd64"
-    elif arch in ("arm64", "aarch64"):
-        arch = "arm64"
-    else:
-        raise Exception(f"Unsupported arch: {arch}")
-
-    return system, arch
+def stable_versions(names):
+    stable = (v for v in names if STABLE_VERSION.fullmatch(v))
+    return sorted(stable, key=Version, reverse=True)
 
 
 def fetch_available_versions():
-    url = "https://releases.hashicorp.com/terraform/index.json"
-    r = requests.get(url, verify=False, timeout=10)
-    data = r.json()["versions"]
-
-    versions = []
-    for v in data.keys():
-        try:
-            pkg_version.parse(v)
-            if "beta" not in v and "rc" not in v and "alpha" not in v:
-                versions.append(v)
-        except Exception:
-            continue
-
-    return sorted(versions, key=pkg_version.parse, reverse=True)
+    response = requests.get(f"{RELEASES}/index.json", timeout=10)
+    response.raise_for_status()
+    data = response.json()
+    if not isinstance(data, dict) or not isinstance(data.get("versions"), dict):
+        raise ValueError("Unexpected Terraform release index")
+    versions = stable_versions(data["versions"])
+    if not versions:
+        raise ValueError("No stable releases found in the Terraform release index")
+    return versions
 
 
-def download_terraform(version: str):
-    system, arch = get_os_arch()
-    url = f"https://releases.hashicorp.com/terraform/{version}/terraform_{version}_{system}_{arch}.zip"
-    print(f"Downloading {url} ...")
-
-    r = requests.get(url, stream=True, verify=False, timeout=60)
-    if r.status_code != 200:
-        raise Exception(f"Terraform {version} not found!")
-
-    zip_path = TERRAFORM_DIR / f"terraform_{version}.zip"
-    TERRAFORM_DIR.mkdir(parents=True, exist_ok=True)
-
-    with open(zip_path, "wb") as f:
-        shutil.copyfileobj(r.raw, f)
-
-    extract_path = TERRAFORM_DIR / version
-    with zipfile.ZipFile(zip_path, "r") as zip_ref:
-        zip_ref.extractall(extract_path)
-
-    os.remove(zip_path)
-
-    terraform_bin = extract_path / BIN_NAME
-    if not IS_WINDOWS:
-        terraform_bin.chmod(0o755)
-
-    print(f"Terraform {version} installed at {extract_path}")
-
-
-def add_to_user_path_windows(target_dir: str):
-    result = subprocess.run(
-        ["reg", "query", "HKCU\\Environment", "/v", "Path"],
-        capture_output=True, text=True, timeout=10
+def cached_versions():
+    if not TERRAFORM_DIR.is_dir():
+        return []
+    return stable_versions(
+        path.name for path in TERRAFORM_DIR.iterdir() if (path / BIN_NAME).is_file()
     )
-    current = ""
-    for line in result.stdout.splitlines():
-        m = re.search(r"Path\s+REG_(?:EXPAND_)?SZ\s+(.+)", line)
-        if m:
-            current = m.group(1).strip()
-            break
-
-    parts = current.split(";") if current else []
-    if target_dir in parts:
-        return
-
-    new_path = f"{current};{target_dir}" if current else target_dir
-    subprocess.run(["setx", "PATH", new_path], capture_output=True, timeout=10)
 
 
-def update_symlinks(version: str):
-    bin_path = TERRAFORM_DIR / version / BIN_NAME
+def version_choices(offline):
+    if not offline:
+        try:
+            return fetch_available_versions()
+        except (OSError, ValueError) as exc:
+            # Requests network and HTTP errors inherit from OSError.
+            print(f"Could not load Terraform releases: {exc}", file=sys.stderr)
+            print("Trying cached versions.", file=sys.stderr)
 
+    versions = cached_versions()
+    if not versions:
+        raise ValueError(
+            "No cached versions. Run tfswitch 1.10.5 while online to install one."
+        )
+    return versions
+
+
+def select_version(versions):
+    # Some Windows terminals (notably MinTTY) expose pipes instead of a console.
+    if IS_WINDOWS and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        # Keep recent releases closest to the input prompt for long lists.
+        print("Available versions:", ", ".join(reversed(versions)))
+        choice = input("Enter a Terraform version: ").strip()
+        if choice not in versions:
+            raise ValueError("Choose a version from the list.")
+        return choice
+
+    from InquirerPy import inquirer
+
+    return inquirer.select(message="Select Terraform version:", choices=versions).execute()
+
+
+def download_terraform(version):
+    system, arch = get_os_arch()
+    url = f"{RELEASES}/{version}/terraform_{version}_{system}_{arch}.zip"
+    print(f"Downloading {url} ...", flush=True)
+
+    # Stage on the same filesystem. An interrupted download never enters the cache.
+    TERRAFORM_DIR.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=str(TERRAFORM_DIR)) as temp:
+        archive = Path(temp) / "terraform.zip"
+        with requests.get(url, stream=True, timeout=60) as response:
+            response.raise_for_status()
+            with archive.open("wb") as output:
+                for chunk in response.iter_content(chunk_size=1024 * 1024):
+                    output.write(chunk)
+
+        with zipfile.ZipFile(archive) as package:
+            if BIN_NAME not in package.namelist():
+                raise ValueError(f"Terraform archive is missing {BIN_NAME}")
+            binary = Path(package.extract(BIN_NAME, temp))
+        if not IS_WINDOWS:
+            binary.chmod(0o755)
+        destination = TERRAFORM_DIR / version / BIN_NAME
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        binary.replace(destination)
+
+
+def activate(version):
+    cached = TERRAFORM_DIR / version / BIN_NAME
+    TERRAFORM_BIN.parent.mkdir(parents=True, exist_ok=True)
     if IS_WINDOWS:
-        target_dir = TERRAFORM_BIN.parent
-        target_dir.mkdir(parents=True, exist_ok=True)
-        if TERRAFORM_BIN.exists():
-            TERRAFORM_BIN.unlink()
-        shutil.copy2(bin_path, TERRAFORM_BIN)
+        # Keep the previous executable in place if copying fails or it is in use.
+        with TemporaryDirectory(dir=str(TERRAFORM_BIN.parent)) as temp:
+            staged = Path(temp) / BIN_NAME
+            shutil.copy2(cached, staged)
+            try:
+                staged.replace(TERRAFORM_BIN)
+            except PermissionError as exc:
+                raise PermissionError(
+                    f"Cannot replace {TERRAFORM_BIN}. Close any running Terraform "
+                    f"processes and check write permissions. {exc}"
+                ) from exc
+        return TERRAFORM_BIN
 
-        add_to_user_path_windows(str(target_dir.resolve()))
-    else:
-        target_dir = TERRAFORM_BIN.parent
-        target_dir.mkdir(parents=True, exist_ok=True)
-        if TERRAFORM_BIN.exists() or TERRAFORM_BIN.is_symlink():
-            TERRAFORM_BIN.unlink()
-        TERRAFORM_BIN.symlink_to(bin_path)
+    USER_BIN.parent.mkdir(parents=True, exist_ok=True)
+    for link in (TERRAFORM_BIN, USER_BIN):
+        if link.exists() and not link.is_symlink():
+            raise FileExistsError(f"Refusing to replace an existing file at {link}")
+    for link in (TERRAFORM_BIN, USER_BIN):
+        if link.is_symlink():
+            link.unlink()
+        link.symlink_to(cached)
+    return USER_BIN
 
-        user_bin_dir = USER_BIN.parent
-        user_bin_dir.mkdir(parents=True, exist_ok=True)
-        if USER_BIN.exists() or USER_BIN.is_symlink():
-            USER_BIN.unlink()
-        USER_BIN.symlink_to(bin_path)
-        USER_BIN.chmod(0o755)
 
-        shell_rc = Path.home() / (".zshrc" if os.environ.get("SHELL", "").endswith("zsh") else ".bashrc")
-        export_line = 'export PATH="$HOME/bin:$PATH"'
+def configure_unix_path(persist):
+    export_line = 'export PATH="$HOME/bin:$PATH"'
+    if persist:
+        shell = ".zshrc" if os.environ.get("SHELL", "").endswith("zsh") else ".bashrc"
+        shell_rc = Path.home() / shell
         if not shell_rc.exists() or export_line not in shell_rc.read_text():
-            with open(shell_rc, "a") as f:
-                f.write(f"\n# Added by tfswitch\n{export_line}\n")
-            print(f"Added ~/bin to PATH in {shell_rc}, restart your shell to apply.")
+            with shell_rc.open("a") as profile:
+                profile.write(f"\n# Added by tfswitch\n{export_line}\n")
+            print(f"Added ~/bin to PATH in {shell_rc}. Restart your shell to apply.")
+    print(f"To use this version in the current shell, run {export_line}")
 
-    print(f"Switched to Terraform {version}")
 
-
-def switch_terraform(version: str):
-    bin_path = TERRAFORM_DIR / version / BIN_NAME
-    if not bin_path.exists():
+def switch_terraform(version, offline=False, persist=True):
+    if not STABLE_VERSION.fullmatch(version):
+        raise ValueError("Expected a stable Terraform version such as 1.10.5.")
+    if not (TERRAFORM_DIR / version / BIN_NAME).is_file():
+        if offline:
+            raise ValueError(
+                f"Terraform {version} is not cached. Run without --offline to download it."
+            )
         download_terraform(version)
 
-    update_symlinks(version)
+    active = activate(version)
+    # Terraform itself normally contacts Checkpoint when displaying its version.
+    subprocess.run(
+        [str(active), "-v"], check=True, env=dict(os.environ, CHECKPOINT_DISABLE="1")
+    )
+    print(f"Switched to Terraform {version} at {active}")
+
+    found = shutil.which("terraform")
+    if found and Path(found) == active:
+        return
+    if found:
+        print(f"Your PATH currently selects {found}.", file=sys.stderr)
+    if IS_WINDOWS:
+        windows.configure_path(active.parent, persist)
+    else:
+        configure_unix_path(persist)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="tfswitch", description="Install and switch Terraform versions."
+    )
+    parser.add_argument(
+        "version", nargs="?", help="stable version (e.g. 1.10.5), or omit to choose"
+    )
+    parser.add_argument("--offline", action="store_true", help="only use cached versions")
+    parser.add_argument(
+        "--no-path", action="store_true", help="skip registry and shell profile changes"
+    )
+    args = parser.parse_args(argv)
 
     try:
-        subprocess.run([str(USER_BIN if IS_WINDOWS else USER_BIN), "-v"], check=False)
-    except Exception as e:
-        print(f"Could not run terraform: {e}")
-
-
-def main():
-    available = fetch_available_versions()
-
-    choice = inquirer.select(
-        message="Select Terraform version:",
-        choices=[{"name": v, "value": v} for v in available],
-    ).execute()
-
-    switch_terraform(choice)
+        version = args.version
+        if version is None:
+            version = select_version(version_choices(args.offline))
+        switch_terraform(version, offline=args.offline, persist=not args.no_path)
+    except KeyboardInterrupt:
+        return 130
+    except EOFError:
+        print("No interactive input. Try tfswitch 1.10.5.", file=sys.stderr)
+        return 1
+    except requests.exceptions.SSLError as exc:
+        print(f"tfswitch: {exc}", file=sys.stderr)
+        print("Check your CA bundle and REQUESTS_CA_BUNDLE.", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:
+        print(f"tfswitch: {exc}", file=sys.stderr)
+        return 1
+    return 0
